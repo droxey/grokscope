@@ -1,0 +1,10 @@
+node_modules
+dist
+.git
+.logs
+*.log
+.env
+.env.*
+docs
+cli
+ecosystem.config.cjs

@@ -9,14 +9,53 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT || 4173);
+// Bind address. Defaults to 0.0.0.0 so the server is reachable from outside a
+// container. Set HOST=127.0.0.1 to keep the original local-only behavior.
+const HOST = process.env.HOST || '0.0.0.0';
 const HOME = os.homedir();
-const GROK_HOME = process.env.GROK_HOME || path.join(HOME, '.grok');
-const SESSIONS_ROOT = path.join(GROK_HOME, 'sessions');
-const WORKTREES_PREFIX = path.join(GROK_HOME, 'worktrees');
-const TAP_ROOT = path.join(HOME, '.grok-tap');
-const TAP_INDEX = path.join(TAP_ROOT, 'index.jsonl');
+
+// GROK_HOME accepts one path or a comma-separated list of grok homes, so
+// sessions synced from several machines can be shown together. Each entry may
+// carry a label as label=/path. Without a label, the parent folder name is used
+// when the folder is named .grok (for example /data/mac/.grok gives "mac").
+function parseSources(raw) {
+  const entries = String(raw || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const list = entries.length ? entries : [path.join(HOME, '.grok')];
+  const used = new Map();
+  return list.map((entry) => {
+    let label = '';
+    let home = entry;
+    const eq = entry.indexOf('=');
+    if (eq > 0 && !entry.slice(0, eq).includes('/')) {
+      label = entry.slice(0, eq).trim();
+      home = entry.slice(eq + 1).trim();
+    }
+    home = path.resolve(home);
+    if (!label) {
+      label = path.basename(home) === '.grok' ? path.basename(path.dirname(home)) : path.basename(home);
+    }
+    const n = (used.get(label) || 0) + 1;
+    used.set(label, n);
+    if (n > 1) label = label + '-' + n;
+    return {
+      label,
+      home,
+      sessionsRoot: path.join(home, 'sessions'),
+      worktreesPrefix: path.join(home, 'worktrees'),
+      // The tap proxy writes to ~/.grok-tap next to ~/.grok, so look beside each home.
+      tapRoot: path.join(path.dirname(home), '.grok-tap'),
+    };
+  });
+}
+const SOURCES = parseSources(process.env.GROK_HOME);
+const GROK_HOME = SOURCES.map((s) => s.home).join(',');
 const TOKEN_WINDOW_SEC = 30.0;
 const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024; // 5MB - stream instead of read whole
 
@@ -142,11 +181,21 @@ async function readSubagentMetas(sessPath) {
 
 async function listSessions() {
   const out = [];
+  for (const source of SOURCES) {
+    await listSessionsInSource(source, out);
+  }
+  // Sort: most-recent first, but children stay attached to their parents on the client.
+  out.sort((a, b) => b.last_active - a.last_active);
+  return out;
+}
+
+async function listSessionsInSource(source, out) {
+  const SESSIONS_ROOT = source.sessionsRoot;
   let cwdDirs;
   try {
     cwdDirs = await fsp.readdir(SESSIONS_ROOT, { withFileTypes: true });
   } catch {
-    return out;
+    return;
   }
   for (const d of cwdDirs) {
     if (!d.isDirectory()) continue;
@@ -179,6 +228,8 @@ async function listSessions() {
         created_at: summary.created_at || '',
         updated_at: summary.updated_at || '',
         last_active: lastActive,
+        source: source.label,
+        is_worktree: cwd.startsWith(source.worktreesPrefix),
         subagent_metas: subagentMetas, // raw records from this session's own subagents/ dir
       });
     }
@@ -211,15 +262,12 @@ async function listSessions() {
       };
     }
   }
-  // Sort: most-recent first, but children stay attached to their parents on the client.
-  out.sort((a, b) => b.last_active - a.last_active);
-  return out;
 }
 
 async function pickActiveSession() {
   const all = await listSessions();
   if (all.length === 0) return null;
-  const primary = all.filter((s) => !s.cwd.startsWith(WORKTREES_PREFIX));
+  const primary = all.filter((s) => !s.is_worktree);
   return (primary.length ? primary : all)[0];
 }
 
@@ -234,6 +282,7 @@ async function collectStats(sess) {
   const stats = {
     meta: {
       id: sess.id,
+      source: sess.source || null,
       cwd: sess.cwd,
       model: sess.model,
       title: sess.title,
@@ -426,11 +475,13 @@ async function collectStats(sess) {
 // ------------ captures ------------
 
 async function readCaptures(limit = 100) {
-  const exists = await safeStat(TAP_INDEX);
-  if (!exists) return [];
   const rows = [];
-  for await (const row of iterJsonl(TAP_INDEX)) {
-    rows.push(row);
+  for (const source of SOURCES) {
+    const idx = path.join(source.tapRoot, 'index.jsonl');
+    if (!(await safeStat(idx))) continue;
+    for await (const row of iterJsonl(idx)) {
+      rows.push(SOURCES.length > 1 ? { ...row, source: source.label } : row);
+    }
   }
   return rows.slice(-limit).reverse();
 }
@@ -484,14 +535,15 @@ function extractLastDataEvent(respText, predicate) {
   return null;
 }
 
-async function parseUsageForTag(tag, indexRow) {
-  const reqPath = path.join(TAP_ROOT, `${tag}-req.txt`);
-  const respPath = path.join(TAP_ROOT, `${tag}-resp.txt`);
+async function parseUsageForTag(tag, indexRow, tapRoot) {
+  const reqPath = path.join(tapRoot, `${tag}-req.txt`);
+  const respPath = path.join(tapRoot, `${tag}-resp.txt`);
   const reqStat = await safeStat(reqPath);
   const respStat = await safeStat(respPath);
   if (!reqStat || !respStat) return null;
   const mtimeMs = Math.max(reqStat.mtimeMs, respStat.mtimeMs);
-  const cached = usageCache.get(tag);
+  const cacheKey = tapRoot + '\u0000' + tag;
+  const cached = usageCache.get(cacheKey);
   if (cached && cached.mtimeMs === mtimeMs) return cached;
   let reqText, respText;
   try {
@@ -507,7 +559,7 @@ async function parseUsageForTag(tag, indexRow) {
   const usage = completed?.response?.usage || null;
   if (!usage) {
     const negative = { tag, mtimeMs, has_usage: false };
-    usageCache.set(tag, negative);
+    usageCache.set(cacheKey, negative);
     return negative;
   }
   const record = {
@@ -527,19 +579,21 @@ async function parseUsageForTag(tag, indexRow) {
     cost_usd: Number(usage.cost_in_usd_ticks || 0) / 1e9,
     elapsed_ms: indexRow?.elapsed_ms || 0,
   };
-  usageCache.set(tag, record);
+  usageCache.set(cacheKey, record);
   return record;
 }
 
 async function listAllUsage() {
   // Read tap index, return parsed usage records for each /v1/responses 200 call.
-  const exists = await safeStat(TAP_INDEX);
-  if (!exists) return [];
   const out = [];
-  for await (const row of iterJsonl(TAP_INDEX)) {
-    if (row.path !== '/v1/responses' || Number(row.status) !== 200) continue;
-    const rec = await parseUsageForTag(row.tag, row);
-    if (rec && rec.has_usage) out.push(rec);
+  for (const source of SOURCES) {
+    const idx = path.join(source.tapRoot, 'index.jsonl');
+    if (!(await safeStat(idx))) continue;
+    for await (const row of iterJsonl(idx)) {
+      if (row.path !== '/v1/responses' || Number(row.status) !== 200) continue;
+      const rec = await parseUsageForTag(row.tag, row, source.tapRoot);
+      if (rec && rec.has_usage) out.push(rec);
+    }
   }
   return out;
 }
@@ -1035,10 +1089,47 @@ async function gitHistory(cwd) {
 // ------------ express app ------------
 
 const app = express();
+app.disable('x-powered-by');
 app.use(cors());
 
+// Optional HTTP basic auth, turned on only when both GROKSCOPE_USER and
+// GROKSCOPE_PASS are set. It is defense in depth, not a replacement for
+// keeping the app off the public internet.
+const AUTH_USER = process.env.GROKSCOPE_USER || '';
+const AUTH_PASS = process.env.GROKSCOPE_PASS || '';
+if ((AUTH_USER && !AUTH_PASS) || (!AUTH_USER && AUTH_PASS)) {
+  console.error('[grok-dashboard] set both GROKSCOPE_USER and GROKSCOPE_PASS, or neither');
+  process.exit(1);
+}
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ab.length !== bb.length) {
+    crypto.timingSafeEqual(bb, bb);
+    return false;
+  }
+  return crypto.timingSafeEqual(ab, bb);
+}
+const AUTH_ENABLED = Boolean(AUTH_USER && AUTH_PASS);
+if (AUTH_ENABLED) {
+  app.use((req, res, next) => {
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Basic ')) {
+      const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+      const i = decoded.indexOf(':');
+      const user = i >= 0 ? decoded.slice(0, i) : decoded;
+      const pass = i >= 0 ? decoded.slice(i + 1) : '';
+      const okUser = safeEqual(user, AUTH_USER);
+      const okPass = safeEqual(pass, AUTH_PASS);
+      if (okUser && okPass) return next();
+    }
+    res.setHeader('WWW-Authenticate', 'Basic realm="grokscope", charset="UTF-8"');
+    res.status(401).type('text/plain').send('Authentication required');
+  });
+}
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, port: PORT, grok_home: GROK_HOME });
+  res.json({ ok: true, port: PORT, grok_home: GROK_HOME, sources: SOURCES.map((s) => ({ label: s.label, home: s.home })) });
 });
 
 app.get('/api/sessions', async (_req, res) => {
@@ -1052,7 +1143,8 @@ app.get('/api/sessions', async (_req, res) => {
         title: s.title,
         last_active: new Date(s.last_active * 1000).toISOString(),
         num_messages: s.num_messages,
-        is_worktree: s.cwd.startsWith(WORKTREES_PREFIX),
+        source: s.source || null,
+        is_worktree: !!s.is_worktree,
         parent_id: s.parent_id || null,
         subagent_info: s.subagent_info || null,
         subagent_count: (s.subagent_metas || []).length,
@@ -1231,7 +1323,20 @@ app.get('/api/stream', async (req, res) => {
   });
 });
 
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`[grok-dashboard] api listening on http://127.0.0.1:${PORT}`);
-  console.log(`[grok-dashboard] GROK_HOME=${GROK_HOME}`);
+// Serve the built frontend (npm run build writes dist/). API routes above win.
+const DIST_DIR = process.env.GROKSCOPE_DIST || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist');
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR, { index: 'index.html' }));
+  // This is a two-page app (index.html and session.html), so unknown paths fall
+  // back to index.html only when the request accepts HTML.
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || !req.accepts('html')) return next();
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+app.listen(PORT, HOST, () => {
+  console.log('[grok-dashboard] listening on http://' + HOST + ':' + PORT);
+  for (const s of SOURCES) console.log('[grok-dashboard] source ' + s.label + ': ' + s.home + ' (tap ' + s.tapRoot + ')');
+  console.log('[grok-dashboard] basic auth: ' + (AUTH_ENABLED ? 'on' : 'off'));
 });

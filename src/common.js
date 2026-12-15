@@ -495,8 +495,8 @@ export function renderSidebarSessions() {
       const tools = info?.tool_calls ? ` · ${info.tool_calls} tools` : '';
       sub.innerHTML = `<span class="badge badge-${status}">${info?.type || 'subagent'}</span> <span class="badge-status">${status}</span>${dur}${tools}`;
     } else {
-      sub.textContent = truncMid(s.cwd, 38);
-      sub.title = s.cwd;
+      sub.textContent = (s.source ? '[' + s.source + '] ' : '') + truncMid(s.cwd, 38);
+      sub.title = (s.source ? s.source + ': ' : '') + s.cwd;
     }
 
     const m = document.createElement('div');
